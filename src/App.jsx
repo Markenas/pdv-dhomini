@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { Coffee, Package, Receipt, Plus, Minus, Trash2, AlertTriangle, X, Users, LogOut, Search, Clock } from "lucide-react";
+import { Coffee, Package, Receipt, Plus, Minus, Trash2, AlertTriangle, X, Users, LogOut, Search, Clock, Pencil } from "lucide-react";
 import { loadShared, saveShared, subscribeShared } from "./lib/storage";
 
 const FONT_LINK_ID = "pdv-cafeteria-fonts";
@@ -39,12 +39,16 @@ const SEED_INSUMOS = [
 ];
 
 const PAY_METHODS = ["Dinheiro", "Cartão", "Pix"];
+const CAFE_NAME = "Pausa Café";
+
+const SEED_CONFIG = { maxTickets: 30 };
 
 const KEYS = {
   produtos: "cafeteria-produtos",
   insumos: "cafeteria-insumos",
   comandas: "cafeteria-comandas",
   funcionarios: "cafeteria-funcionarios",
+  config: "cafeteria-config",
 };
 
 export default function PDVCafeteria() {
@@ -58,8 +62,10 @@ export default function PDVCafeteria() {
   const [insumos, setInsumos] = useState([]);
   const [comandas, setComandas] = useState([]);
   const [funcionarios, setFuncionarios] = useState([]);
+  const [config, setConfig] = useState(SEED_CONFIG);
   const [currentEmployee, setCurrentEmployee] = useState(null);
   const [caixaFiltro, setCaixaFiltro] = useState("hoje");
+  const [caixaMes, setCaixaMes] = useState(new Date().toISOString().slice(0, 7));
   const [printData, setPrintData] = useState(null);
 
   useEffect(() => {
@@ -72,16 +78,18 @@ export default function PDVCafeteria() {
 
   useEffect(() => {
     (async () => {
-      const [p, i, c, f] = await Promise.all([
+      const [p, i, c, f, cfg] = await Promise.all([
         loadShared(KEYS.produtos, SEED_PRODUTOS),
         loadShared(KEYS.insumos, SEED_INSUMOS),
         loadShared(KEYS.comandas, []),
         loadShared(KEYS.funcionarios, []),
+        loadShared(KEYS.config, SEED_CONFIG),
       ]);
       setProdutos(p);
       setInsumos(i);
       setComandas(c);
       setFuncionarios(f);
+      setConfig(cfg);
       setReady(true);
     })();
   }, []);
@@ -93,6 +101,7 @@ export default function PDVCafeteria() {
       [KEYS.insumos]: setInsumos,
       [KEYS.comandas]: setComandas,
       [KEYS.funcionarios]: setFuncionarios,
+      [KEYS.config]: setConfig,
     };
     const unsubscribe = subscribeShared((key, value) => {
       const setter = setterByKey[key];
@@ -105,16 +114,18 @@ export default function PDVCafeteria() {
   const persistInsumos = (next) => { setInsumos(next); saveShared(KEYS.insumos, next); };
   const persistComandas = (next) => { setComandas(next); saveShared(KEYS.comandas, next); };
   const persistFuncionarios = (next) => { setFuncionarios(next); saveShared(KEYS.funcionarios, next); };
+  const persistConfig = (next) => { setConfig(next); saveShared(KEYS.config, next); };
 
   const lowStock = insumos.filter((i) => i.qty <= i.minQty);
   const comandasAbertas = comandas.filter((c) => c.status === "aberta");
 
   const vendasFiltradas = useMemo(() => {
-    const pagas = comandas.filter((c) => c.status === "paga");
+    const pagas = comandas.filter((c) => c.status === "paga" && c.closedAt);
     if (caixaFiltro === "todos") return pagas;
+    if (caixaFiltro === "mes") return pagas.filter((c) => c.closedAt.slice(0, 7) === caixaMes);
     const hoje = todayStr();
-    return pagas.filter((c) => c.dateStr === hoje);
-  }, [comandas, caixaFiltro]);
+    return pagas.filter((c) => c.closedAt.slice(0, 10) === hoje);
+  }, [comandas, caixaFiltro, caixaMes]);
 
   if (!ready) {
     return (
@@ -163,7 +174,7 @@ export default function PDVCafeteria() {
       <header className="px-4 sm:px-6 py-4 flex items-center justify-between border-b" style={{ borderColor: "#4A3B2A" }}>
         <div className="flex items-center gap-2">
           <Coffee size={22} color="#C99A4A" />
-          <h1 className="pdv-serif text-xl sm:text-2xl" style={{ color: "#F2E9DA" }}>Dhomini Café · PDV</h1>
+          <h1 className="pdv-serif text-xl sm:text-2xl" style={{ color: "#F2E9DA" }}>{CAFE_NAME} · PDV</h1>
         </div>
         <div className="flex items-center gap-3">
           {lowStock.length > 0 && (
@@ -213,15 +224,30 @@ export default function PDVCafeteria() {
             setComandas={persistComandas}
             currentEmployee={currentEmployee}
             onPrint={setPrintData}
+            maxTickets={config.maxTickets}
           />
         )}
         {tab === "produtos" && <ProdutosTab produtos={produtos} setProdutos={persistProdutos} />}
         {tab === "estoque" && <EstoqueTab insumos={insumos} setInsumos={persistInsumos} />}
         {tab === "caixa" && currentEmployee.role === "dono" && (
-          <CaixaTab vendas={vendasFiltradas} filtro={caixaFiltro} setFiltro={setCaixaFiltro} comandas={comandas} setComandas={persistComandas} />
+          <CaixaTab
+            vendas={vendasFiltradas}
+            filtro={caixaFiltro}
+            setFiltro={setCaixaFiltro}
+            mes={caixaMes}
+            setMes={setCaixaMes}
+            comandas={comandas}
+            setComandas={persistComandas}
+          />
         )}
         {tab === "equipe" && (
-          <EquipeTab funcionarios={funcionarios} setFuncionarios={persistFuncionarios} currentEmployee={currentEmployee} />
+          <EquipeTab
+            funcionarios={funcionarios}
+            setFuncionarios={persistFuncionarios}
+            currentEmployee={currentEmployee}
+            config={config}
+            setConfig={persistConfig}
+          />
         )}
       </main>
     </div>
@@ -263,7 +289,7 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
       <div className="pdv-card rounded-xl p-6 w-full max-w-sm" style={{ background: "#2F241A", border: "1px solid #4A3B2A" }}>
         <div className="flex items-center gap-2 mb-5 justify-center">
           <Coffee size={22} color="#C99A4A" />
-          <h1 className="pdv-serif text-xl" style={{ color: "#F2E9DA" }}>Dhomini Café</h1>
+          <h1 className="pdv-serif text-xl" style={{ color: "#F2E9DA" }}>{CAFE_NAME}</h1>
         </div>
 
         {funcionarios.length === 0 ? (
@@ -315,7 +341,7 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
 
 /* ---------------- COMANDAS ---------------- */
 
-function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint }) {
+function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint, maxTickets }) {
   const [mode, setMode] = useState("lista"); // lista | nova | editar | pagar
   const [activeId, setActiveId] = useState(null);
   const [cart, setCart] = useState([]);
@@ -333,9 +359,11 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   }, [produtos]);
 
   const nextTicketNumber = () => {
-    const hoje = todayStr();
-    const todays = comandas.filter((c) => c.dateStr === hoje);
-    return todays.length ? Math.max(...todays.map((c) => c.ticketNumber)) + 1 : 1;
+    const emUso = new Set(comandas.filter((c) => c.status === "aberta").map((c) => c.ticketNumber));
+    for (let n = 1; n <= maxTickets; n++) {
+      if (!emUso.has(n)) return n;
+    }
+    return maxTickets + 1; // todas as fichas em uso — número extra temporário
   };
 
   const startNova = () => { setCart([]); setClientName(""); setMode("nova"); setActiveId(null); };
@@ -472,12 +500,12 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
             {cart.map((it, idx) => (
               <div key={idx} className="flex items-center justify-between text-sm" style={{ color: "#F2E9DA" }}>
                 <span className="flex-1 truncate">{it.name}</span>
-                <div className="flex items-center gap-1">
-                  <button onClick={() => changeQty(idx, -1)} className="p-1 rounded" style={{ background: "#3A2A1F" }}><Minus size={12} color="#F2E9DA" /></button>
-                  <span className="w-5 text-center pdv-mono">{it.qty}</span>
-                  <button onClick={() => changeQty(idx, 1)} className="p-1 rounded" style={{ background: "#3A2A1F" }}><Plus size={12} color="#F2E9DA" /></button>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => changeQty(idx, -1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Minus size={20} color="#F2E9DA" /></button>
+                  <span className="w-6 text-center pdv-mono text-base">{it.qty}</span>
+                  <button onClick={() => changeQty(idx, 1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Plus size={20} color="#F2E9DA" /></button>
                   <span className="w-16 text-right pdv-mono">{fmtBRL(it.price * it.qty)}</span>
-                  <button onClick={() => removeItem(idx)}><X size={12} color="#C1553D" /></button>
+                  <button onClick={() => removeItem(idx)} className="p-2"><X size={20} color="#C1553D" /></button>
                 </div>
               </div>
             ))}
@@ -558,6 +586,11 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
         </div>
       </div>
       {buscaErro && <p className="text-xs" style={{ color: "#C1553D" }}>{buscaErro}</p>}
+      {abertas.length >= maxTickets && (
+        <p className="text-xs" style={{ color: "#E0A36E" }}>
+          Todas as {maxTickets} fichas estão em uso no momento. A próxima comanda vai receber um número extra até alguma ficha ser liberada.
+        </p>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {abertas.map((c) => {
@@ -605,14 +638,28 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
 
 /* ---------------- PRODUTOS ---------------- */
 
+const parseMoney = (v) => parseFloat(String(v).replace(",", ".")) || 0;
+
 function ProdutosTab({ produtos, setProdutos }) {
   const [form, setForm] = useState({ name: "", category: "", price: "", cost: "" });
+  const [editId, setEditId] = useState(null);
+  const [editForm, setEditForm] = useState({ name: "", category: "", price: "", cost: "" });
+
   const add = () => {
     if (!form.name || !form.price) return;
-    setProdutos([...produtos, { id: genId(), name: form.name, category: form.category || "Outros", price: parseFloat(form.price) || 0, cost: parseFloat(form.cost) || 0 }]);
+    setProdutos([...produtos, { id: genId(), name: form.name, category: form.category || "Outros", price: parseMoney(form.price), cost: parseMoney(form.cost) }]);
     setForm({ name: "", category: "", price: "", cost: "" });
   };
   const remove = (id) => setProdutos(produtos.filter((p) => p.id !== id));
+
+  const startEdit = (p) => { setEditId(p.id); setEditForm({ name: p.name, category: p.category, price: String(p.price), cost: String(p.cost) }); };
+  const saveEdit = () => {
+    setProdutos(produtos.map((p) => p.id === editId
+      ? { ...p, name: editForm.name, category: editForm.category || "Outros", price: parseMoney(editForm.price), cost: parseMoney(editForm.cost) }
+      : p));
+    setEditId(null);
+  };
+
   return (
     <div className="space-y-4">
       <div className="pdv-card rounded-lg p-4 grid grid-cols-2 sm:grid-cols-5 gap-2 items-end">
@@ -630,12 +677,35 @@ function ProdutosTab({ produtos, setProdutos }) {
           <tbody>
             {produtos.map((p) => (
               <tr key={p.id} style={{ borderTop: "1px solid #4A3B2A", color: "#F2E9DA" }}>
-                <td className="p-3">{p.name}</td>
-                <td className="p-3" style={{ color: "#C9B79C" }}>{p.category}</td>
-                <td className="p-3 pdv-mono">{fmtBRL(p.price)}</td>
-                <td className="p-3 pdv-mono">{fmtBRL(p.cost)}</td>
-                <td className="p-3 pdv-mono" style={{ color: "#7C8A5C" }}>{fmtBRL(p.price - p.cost)}</td>
-                <td className="p-3"><button onClick={() => remove(p.id)}><Trash2 size={14} color="#C1553D" /></button></td>
+                {editId === p.id ? (
+                  <>
+                    <td className="p-2"><input value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} className="w-full px-2 py-1 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
+                    <td className="p-2"><input value={editForm.category} onChange={(e) => setEditForm({ ...editForm, category: e.target.value })} className="w-full px-2 py-1 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
+                    <td className="p-2"><input inputMode="decimal" value={editForm.price} onChange={(e) => setEditForm({ ...editForm, price: e.target.value })} className="w-20 px-2 py-1 rounded text-sm pdv-mono" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
+                    <td className="p-2"><input inputMode="decimal" value={editForm.cost} onChange={(e) => setEditForm({ ...editForm, cost: e.target.value })} className="w-20 px-2 py-1 rounded text-sm pdv-mono" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
+                    <td className="p-3" style={{ color: "#8A7863" }}>—</td>
+                    <td className="p-2">
+                      <div className="flex gap-1">
+                        <button onClick={saveEdit} className="text-xs px-2 py-1 rounded" style={{ background: "#7C8A5C", color: "#1D2314" }}>Salvar</button>
+                        <button onClick={() => setEditId(null)} className="text-xs px-2 py-1 rounded" style={{ background: "#3A2A1F", color: "#C9B79C" }}>Cancelar</button>
+                      </div>
+                    </td>
+                  </>
+                ) : (
+                  <>
+                    <td className="p-3">{p.name}</td>
+                    <td className="p-3" style={{ color: "#C9B79C" }}>{p.category}</td>
+                    <td className="p-3 pdv-mono">{fmtBRL(p.price)}</td>
+                    <td className="p-3 pdv-mono">{fmtBRL(p.cost)}</td>
+                    <td className="p-3 pdv-mono" style={{ color: "#7C8A5C" }}>{fmtBRL(p.price - p.cost)}</td>
+                    <td className="p-3">
+                      <div className="flex gap-2">
+                        <button onClick={() => startEdit(p)} title="Editar"><Pencil size={14} color="#C9B79C" /></button>
+                        <button onClick={() => remove(p.id)} title="Excluir"><Trash2 size={14} color="#C1553D" /></button>
+                      </div>
+                    </td>
+                  </>
+                )}
               </tr>
             ))}
           </tbody>
@@ -651,7 +721,7 @@ function EstoqueTab({ insumos, setInsumos }) {
   const [form, setForm] = useState({ name: "", unit: "", qty: "", minQty: "" });
   const add = () => {
     if (!form.name) return;
-    setInsumos([...insumos, { id: genId(), name: form.name, unit: form.unit || "un", qty: parseFloat(form.qty) || 0, minQty: parseFloat(form.minQty) || 0 }]);
+    setInsumos([...insumos, { id: genId(), name: form.name, unit: form.unit || "un", qty: parseMoney(form.qty), minQty: parseMoney(form.minQty) }]);
     setForm({ name: "", unit: "", qty: "", minQty: "" });
   };
   const adjust = (id, delta) => setInsumos(insumos.map((i) => (i.id === id ? { ...i, qty: Math.max(0, i.qty + delta) } : i)));
@@ -674,10 +744,10 @@ function EstoqueTab({ insumos, setInsumos }) {
                 <div className="text-sm font-medium flex items-center gap-1" style={{ color: "#F2E9DA" }}>{i.name} {low && <AlertTriangle size={13} color="#E0A36E" />}</div>
                 <div className="pdv-mono text-xs" style={{ color: low ? "#E0A36E" : "#C9B79C" }}>{i.qty} {i.unit} (mín. {i.minQty})</div>
               </div>
-              <div className="flex items-center gap-1">
-                <button onClick={() => adjust(i.id, -1)} className="p-1.5 rounded" style={{ background: "#3A2A1F" }}><Minus size={13} color="#F2E9DA" /></button>
-                <button onClick={() => adjust(i.id, 1)} className="p-1.5 rounded" style={{ background: "#3A2A1F" }}><Plus size={13} color="#F2E9DA" /></button>
-                <button onClick={() => remove(i.id)} className="p-1.5"><Trash2 size={13} color="#C1553D" /></button>
+              <div className="flex items-center gap-2">
+                <button onClick={() => adjust(i.id, -1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Minus size={18} color="#F2E9DA" /></button>
+                <button onClick={() => adjust(i.id, 1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Plus size={18} color="#F2E9DA" /></button>
+                <button onClick={() => remove(i.id)} className="p-2"><Trash2 size={16} color="#C1553D" /></button>
               </div>
             </div>
           );
@@ -689,8 +759,9 @@ function EstoqueTab({ insumos, setInsumos }) {
 
 /* ---------------- EQUIPE ---------------- */
 
-function EquipeTab({ funcionarios, setFuncionarios, currentEmployee }) {
+function EquipeTab({ funcionarios, setFuncionarios, currentEmployee, config, setConfig }) {
   const [form, setForm] = useState({ name: "", pin: "", role: "funcionario" });
+  const [fichas, setFichas] = useState(String(config.maxTickets));
   const add = () => {
     if (!form.name || form.pin.length !== 4) return;
     setFuncionarios([...funcionarios, { id: genId(), name: form.name, pin: form.pin, role: form.role }]);
@@ -698,8 +769,23 @@ function EquipeTab({ funcionarios, setFuncionarios, currentEmployee }) {
   };
   const remove = (id) => setFuncionarios(funcionarios.filter((f) => f.id !== id));
   const isDono = currentEmployee.role === "dono";
+  const salvarFichas = () => {
+    const n = parseInt(fichas, 10);
+    if (n > 0) setConfig({ ...config, maxTickets: n });
+  };
   return (
     <div className="space-y-4 max-w-md">
+      {isDono && (
+        <div className="pdv-card rounded-lg p-4 space-y-2">
+          <label className="text-xs block" style={{ color: "#C9B79C" }}>Quantidade de fichas físicas do estabelecimento</label>
+          <div className="flex gap-2">
+            <input value={fichas} inputMode="numeric" onChange={(e) => setFichas(e.target.value.replace(/\D/g, ""))}
+              className="w-24 px-2 py-1.5 rounded text-sm pdv-mono" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
+            <button onClick={salvarFichas} className="px-3 py-1.5 rounded text-sm font-medium" style={{ background: "#C99A4A", color: "#231912" }}>Salvar</button>
+          </div>
+          <p className="text-xs" style={{ color: "#8A7863" }}>Atual: {config.maxTickets} fichas. O número de uma comanda volta a ficar livre assim que ela é paga.</p>
+        </div>
+      )}
       {isDono && (
         <div className="pdv-card rounded-lg p-4 space-y-2">
           <Field label="Nome" value={form.name} onChange={(v) => setForm({ ...form, name: v })} />
@@ -731,7 +817,7 @@ function EquipeTab({ funcionarios, setFuncionarios, currentEmployee }) {
 
 /* ---------------- CAIXA ---------------- */
 
-function CaixaTab({ vendas, filtro, setFiltro, setComandas, comandas }) {
+function CaixaTab({ vendas, filtro, setFiltro, mes, setMes, setComandas, comandas }) {
   const [confirmDelete, setConfirmDelete] = useState(null);
   const excluirVenda = (id) => {
     setComandas(comandas.filter((c) => c.id !== id));
@@ -745,11 +831,15 @@ function CaixaTab({ vendas, filtro, setFiltro, setComandas, comandas }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2">
-        {[{ id: "hoje", label: "Hoje" }, { id: "todos", label: "Todo o período" }].map((f) => (
+      <div className="flex flex-wrap gap-2 items-center">
+        {[{ id: "hoje", label: "Hoje" }, { id: "mes", label: "Mensal" }, { id: "todos", label: "Todo o período" }].map((f) => (
           <button key={f.id} onClick={() => setFiltro(f.id)} className="px-3 py-1.5 rounded text-sm"
             style={{ background: filtro === f.id ? "#C99A4A" : "#3A2A1F", color: filtro === f.id ? "#231912" : "#C9B79C" }}>{f.label}</button>
         ))}
+        {filtro === "mes" && (
+          <input type="month" value={mes} onChange={(e) => setMes(e.target.value)}
+            className="px-2 py-1.5 rounded text-sm pdv-mono" style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
+        )}
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -830,7 +920,7 @@ function ReceiptPrint({ data }) {
     const total = c.items.reduce((s, it) => s + it.price * it.qty, 0);
     return (
       <div className="pdv-receipt-print">
-        <div style={{ textAlign: "center", fontWeight: 700, fontSize: "14px" }}>DHOMINI CAFÉ</div>
+        <div style={{ textAlign: "center", fontWeight: 700, fontSize: "14px" }}>PAUSA CAFÉ</div>
         <div style={{ textAlign: "center", fontSize: "10px", marginBottom: "6px" }}>{dataHora}</div>
         <div style={{ borderTop: "1px dashed #000", margin: "4px 0" }} />
         <div style={{ textAlign: "center", fontSize: "11px", marginTop: "6px" }}>SENHA</div>
@@ -860,7 +950,7 @@ function ReceiptPrint({ data }) {
   const total = c.items.reduce((s, it) => s + it.price * it.qty, 0);
   return (
     <div className="pdv-receipt-print">
-      <div style={{ textAlign: "center", fontWeight: 700, fontSize: "14px" }}>DHOMINI CAFÉ</div>
+      <div style={{ textAlign: "center", fontWeight: 700, fontSize: "14px" }}>PAUSA CAFÉ</div>
       <div style={{ textAlign: "center", fontSize: "10px", marginBottom: "6px" }}>{dataHora}</div>
       <div style={{ borderTop: "1px dashed #000", margin: "4px 0" }} />
       <div style={{ fontSize: "11px" }}>Comanda #{c.ticketNumber} {c.clientName ? `· ${c.clientName}` : ""}</div>
@@ -885,7 +975,7 @@ function Field({ label, value, onChange, numeric }) {
   return (
     <label className="text-xs" style={{ color: "#C9B79C" }}>
       {label}
-      <input type={numeric ? "text" : "text"} inputMode={numeric ? "numeric" : "text"} value={value} onChange={(e) => onChange(e.target.value)}
+      <input type="text" inputMode={numeric ? "decimal" : "text"} value={value} onChange={(e) => onChange(e.target.value)}
         className="block w-full mt-1 px-2 py-1.5 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
     </label>
   );
