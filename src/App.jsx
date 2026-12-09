@@ -1,8 +1,25 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { Coffee, Package, Receipt, Plus, Minus, Trash2, AlertTriangle, X, Users, LogOut, Search, Clock, Pencil } from "lucide-react";
-import { loadShared, saveShared, subscribeShared } from "./lib/storage";
+import { Coffee, Package, Receipt, Plus, Minus, Trash2, AlertTriangle, X, Users, LogOut, Search, Clock, Download } from "lucide-react";
+import { loadShared, saveShared, subscribeShared, TEST_MODE } from "./lib/storage";
+import { Field, Stat, inputStyle } from "./ui";
+import EstoqueTab from "./EstoqueTab";
+import ProdutosTab from "./ProdutosTab";
+import { genId, todayStr, localDateStr, localMonthStr, fmtBRL, fmtPct, fmtDateBR, parseMoney } from "./lib/utils";
+import {
+  normalizeInsumo, normalizeProduto, productCost, consumoDaVenda, applyConsumo,
+} from "./lib/estoque";
+import { buildEstoqueSheets, buildVendasSheets, downloadWorkbook, stampName } from "./lib/exportExcel";
 
 const FONT_LINK_ID = "pdv-cafeteria-fonts";
+
+function TestBanner() {
+  if (!TEST_MODE) return null;
+  return (
+    <div className="text-center text-xs font-semibold px-3 py-1.5" style={{ background: "#E0A36E", color: "#231912" }}>
+      MODO TESTE — estes dados são só de teste, nada aqui afeta o sistema real
+    </div>
+  );
+}
 
 function ensureFonts() {
   if (typeof document === "undefined") return;
@@ -14,10 +31,6 @@ function ensureFonts() {
     "https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=IBM+Plex+Mono:wght@400;600&family=Inter:wght@400;500;600&display=swap";
   document.head.appendChild(link);
 }
-
-const genId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-const todayStr = () => new Date().toISOString().slice(0, 10);
-const fmtBRL = (n) => (Number(n) || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
 const SEED_PRODUTOS = [
   { id: "p1", name: "Espresso", category: "Bebida quente", price: 6, cost: 1.5 },
@@ -49,6 +62,8 @@ const KEYS = {
   comandas: "cafeteria-comandas",
   funcionarios: "cafeteria-funcionarios",
   config: "cafeteria-config",
+  compras: "cafeteria-compras",
+  saidas: "cafeteria-saidas",
 };
 
 export default function PDVCafeteria() {
@@ -65,7 +80,11 @@ export default function PDVCafeteria() {
   const [config, setConfig] = useState(SEED_CONFIG);
   const [currentEmployee, setCurrentEmployee] = useState(null);
   const [caixaFiltro, setCaixaFiltro] = useState("hoje");
-  const [caixaMes, setCaixaMes] = useState(new Date().toISOString().slice(0, 7));
+  const [caixaMes, setCaixaMes] = useState(localMonthStr());
+  const [caixaDia, setCaixaDia] = useState(todayStr());
+  const [saidas, setSaidas] = useState([]);
+  const [compras, setCompras] = useState([]);
+  const [exporting, setExporting] = useState(false);
   const [printData, setPrintData] = useState(null);
 
   useEffect(() => {
@@ -78,30 +97,36 @@ export default function PDVCafeteria() {
 
   useEffect(() => {
     (async () => {
-      const [p, i, c, f, cfg] = await Promise.all([
+      const [p, i, c, f, cfg, cp, sd] = await Promise.all([
         loadShared(KEYS.produtos, SEED_PRODUTOS),
         loadShared(KEYS.insumos, SEED_INSUMOS),
         loadShared(KEYS.comandas, []),
         loadShared(KEYS.funcionarios, []),
         loadShared(KEYS.config, SEED_CONFIG),
+        loadShared(KEYS.compras, []),
+        loadShared(KEYS.saidas, []),
       ]);
-      setProdutos(p);
-      setInsumos(i);
-      setComandas(c);
-      setFuncionarios(f);
-      setConfig(cfg);
+      setProdutos(Array.isArray(p) ? p.map(normalizeProduto) : SEED_PRODUTOS.map(normalizeProduto));
+      setInsumos(Array.isArray(i) ? i.map(normalizeInsumo) : SEED_INSUMOS.map(normalizeInsumo));
+      setComandas(Array.isArray(c) ? c : []);
+      setFuncionarios(Array.isArray(f) ? f : []);
+      setConfig({ ...SEED_CONFIG, ...(cfg || {}) });
+      setCompras(Array.isArray(cp) ? cp : []);
+      setSaidas(Array.isArray(sd) ? sd : []);
       setReady(true);
     })();
   }, []);
 
-  // Mantém os 3 aparelhos sincronizados em tempo real
+  // Mantém os aparelhos sincronizados em tempo real
   useEffect(() => {
     const setterByKey = {
-      [KEYS.produtos]: setProdutos,
-      [KEYS.insumos]: setInsumos,
-      [KEYS.comandas]: setComandas,
-      [KEYS.funcionarios]: setFuncionarios,
-      [KEYS.config]: setConfig,
+      [KEYS.produtos]: (v) => setProdutos((Array.isArray(v) ? v : []).map(normalizeProduto)),
+      [KEYS.insumos]: (v) => setInsumos((Array.isArray(v) ? v : []).map(normalizeInsumo)),
+      [KEYS.comandas]: (v) => setComandas(Array.isArray(v) ? v : []),
+      [KEYS.funcionarios]: (v) => setFuncionarios(Array.isArray(v) ? v : []),
+      [KEYS.config]: (v) => setConfig({ ...SEED_CONFIG, ...(v || {}) }),
+      [KEYS.compras]: (v) => setCompras(Array.isArray(v) ? v : []),
+      [KEYS.saidas]: (v) => setSaidas(Array.isArray(v) ? v : []),
     };
     const unsubscribe = subscribeShared((key, value) => {
       const setter = setterByKey[key];
@@ -115,6 +140,24 @@ export default function PDVCafeteria() {
   const persistComandas = (next) => { setComandas(next); saveShared(KEYS.comandas, next); };
   const persistFuncionarios = (next) => { setFuncionarios(next); saveShared(KEYS.funcionarios, next); };
   const persistConfig = (next) => { setConfig(next); saveShared(KEYS.config, next); };
+  const persistCompras = (next) => { setCompras(next); saveShared(KEYS.compras, next); };
+  const persistSaidas = (next) => { setSaidas(next); saveShared(KEYS.saidas, next); };
+
+  const runExport = async (filename, sheets) => {
+    setExporting(true);
+    try {
+      await downloadWorkbook(filename, sheets);
+    } catch (e) {
+      console.error(e);
+      alert("Não consegui gerar a planilha. Tente de novo.");
+    } finally {
+      setExporting(false);
+    }
+  };
+  const exportEstoque = () =>
+    runExport(stampName("estoque-pausa-cafe"), buildEstoqueSheets(insumos, compras, produtos));
+  const exportVendas = (label) =>
+    runExport(stampName(`vendas-${label}-pausa-cafe`), buildVendasSheets(vendasFiltradas, saidasFiltradas));
 
   const lowStock = insumos.filter((i) => i.qty <= i.minQty);
   const comandasAbertas = comandas.filter((c) => c.status === "aberta");
@@ -122,15 +165,25 @@ export default function PDVCafeteria() {
   const vendasFiltradas = useMemo(() => {
     const pagas = comandas.filter((c) => c.status === "paga" && c.closedAt);
     if (caixaFiltro === "todos") return pagas;
-    if (caixaFiltro === "mes") return pagas.filter((c) => c.closedAt.slice(0, 7) === caixaMes);
-    const hoje = todayStr();
-    return pagas.filter((c) => c.closedAt.slice(0, 10) === hoje);
-  }, [comandas, caixaFiltro, caixaMes]);
+    if (caixaFiltro === "mes") return pagas.filter((c) => localMonthStr(new Date(c.closedAt)) === caixaMes);
+    const alvo = caixaFiltro === "dia" ? caixaDia : todayStr();
+    return pagas.filter((c) => localDateStr(new Date(c.closedAt)) === alvo);
+  }, [comandas, caixaFiltro, caixaMes, caixaDia]);
+
+  const saidasFiltradas = useMemo(() => {
+    if (caixaFiltro === "todos") return saidas;
+    if (caixaFiltro === "mes") return saidas.filter((x) => String(x.date || "").slice(0, 7) === caixaMes);
+    const alvo = caixaFiltro === "dia" ? caixaDia : todayStr();
+    return saidas.filter((x) => x.date === alvo);
+  }, [saidas, caixaFiltro, caixaMes, caixaDia]);
 
   if (!ready) {
     return (
-      <div style={{ fontFamily: "Inter, sans-serif" }} className="min-h-screen flex items-center justify-center bg-stone-900 text-amber-50">
-        Carregando caixa...
+      <div style={{ fontFamily: "Inter, sans-serif" }} className="min-h-screen flex flex-col bg-stone-900 text-amber-50">
+        <TestBanner />
+        <div className="flex-1 flex items-center justify-center">
+          Carregando caixa...
+        </div>
       </div>
     );
   }
@@ -170,6 +223,7 @@ export default function PDVCafeteria() {
       `}</style>
 
       <ReceiptPrint data={printData} />
+      <TestBanner />
 
       <header className="px-4 sm:px-6 py-4 flex items-center justify-between border-b" style={{ borderColor: "#4A3B2A" }}>
         <div className="flex items-center gap-2">
@@ -225,10 +279,23 @@ export default function PDVCafeteria() {
             currentEmployee={currentEmployee}
             onPrint={setPrintData}
             maxTickets={config.maxTickets}
+            insumos={insumos}
+            setInsumos={persistInsumos}
           />
         )}
-        {tab === "produtos" && <ProdutosTab produtos={produtos} setProdutos={persistProdutos} />}
-        {tab === "estoque" && <EstoqueTab insumos={insumos} setInsumos={persistInsumos} />}
+        {tab === "produtos" && <ProdutosTab produtos={produtos} setProdutos={persistProdutos} insumos={insumos} />}
+        {tab === "estoque" && (
+          <EstoqueTab
+            insumos={insumos}
+            setInsumos={persistInsumos}
+            compras={compras}
+            setCompras={persistCompras}
+            produtos={produtos}
+            currentEmployee={currentEmployee}
+            onExport={exportEstoque}
+            exporting={exporting}
+          />
+        )}
         {tab === "caixa" && currentEmployee.role === "dono" && (
           <CaixaTab
             vendas={vendasFiltradas}
@@ -236,8 +303,18 @@ export default function PDVCafeteria() {
             setFiltro={setCaixaFiltro}
             mes={caixaMes}
             setMes={setCaixaMes}
+            dia={caixaDia}
+            setDia={setCaixaDia}
+            saidas={saidasFiltradas}
+            setSaidasAll={persistSaidas}
+            todasSaidas={saidas}
+            currentEmployee={currentEmployee}
             comandas={comandas}
             setComandas={persistComandas}
+            insumos={insumos}
+            setInsumos={persistInsumos}
+            onExport={exportVendas}
+            exporting={exporting}
           />
         )}
         {tab === "equipe" && (
@@ -284,7 +361,8 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center" style={{ background: "#231912", fontFamily: "Inter, sans-serif" }}>
+    <div className="min-h-screen flex items-center justify-center relative pt-10" style={{ background: "#231912", fontFamily: "Inter, sans-serif" }}>
+      <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 50 }}><TestBanner /></div>
       <style>{`.pdv-serif { font-family: 'Fraunces', serif; } .pdv-mono { font-family: 'IBM Plex Mono', monospace; }`}</style>
       <div className="pdv-card rounded-xl p-6 w-full max-w-sm" style={{ background: "#2F241A", border: "1px solid #4A3B2A" }}>
         <div className="flex items-center gap-2 mb-5 justify-center">
@@ -341,8 +419,8 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
 
 /* ---------------- COMANDAS ---------------- */
 
-function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint, maxTickets }) {
-  const [mode, setMode] = useState("lista"); // lista | nova | editar | pagar
+function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint, maxTickets, insumos, setInsumos }) {
+  const [mode, setMode] = useState("lista");
   const [activeId, setActiveId] = useState(null);
   const [cart, setCart] = useState([]);
   const [clientName, setClientName] = useState("");
@@ -363,13 +441,11 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
     for (let n = 1; n <= maxTickets; n++) {
       if (!emUso.has(n)) return n;
     }
-    return maxTickets + 1; // todas as fichas em uso — número extra temporário
+    return maxTickets + 1;
   };
 
   const startNova = () => { setCart([]); setClientName(""); setMode("nova"); setActiveId(null); };
-
   const startEditar = (comanda) => { setActiveId(comanda.id); setCart(comanda.items); setMode("editar"); };
-
   const startPagar = (comanda) => { setActiveId(comanda.id); setMode("pagar"); };
 
   const buscarPorNumero = () => {
@@ -388,12 +464,13 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
         next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
         return next;
       }
-      return [...prev, { productId: produto.id, name: produto.name, price: produto.price, cost: produto.cost, qty: 1 }];
+      return [...prev, { productId: produto.id, name: produto.name, price: produto.price, cost: productCost(produto, insumos), qty: 1 }];
     });
     setFlashId(produto.id);
     window.clearTimeout(window.__pdvFlashTimeout);
     window.__pdvFlashTimeout = window.setTimeout(() => setFlashId(null), 450);
   };
+
   const changeQty = (idx, delta) => {
     setCart((prev) => {
       const next = [...prev];
@@ -403,6 +480,7 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
       return next;
     });
   };
+
   const removeItem = (idx) => setCart((prev) => prev.filter((_, i) => i !== idx));
   const cartTotal = useMemo(() => cart.reduce((s, it) => s + it.price * it.qty, 0), [cart]);
 
@@ -432,13 +510,19 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   const confirmarPagamento = () => {
     const comanda = comandas.find((c) => c.id === activeId);
     if (!comanda) return;
-    const total = comanda.items.reduce((s, it) => s + it.price * it.qty, 0);
-    const totalCost = comanda.items.reduce((s, it) => s + it.cost * it.qty, 0);
+    const items = comanda.items.map((it) => {
+      const p = produtos.find((x) => x.id === it.productId);
+      return p ? { ...it, cost: productCost(p, insumos) } : it;
+    });
+    const total = items.reduce((s, it) => s + it.price * it.qty, 0);
+    const totalCost = items.reduce((s, it) => s + it.cost * it.qty, 0);
     const closedAt = new Date().toISOString();
+    const consumo = consumoDaVenda(items, produtos, insumos);
     const comandaFechada = {
-      ...comanda, status: "paga", closedBy: currentEmployee.name, closedAt,
-      paymentMethod: payMethod, total, totalCost, profit: total - totalCost,
+      ...comanda, items, status: "paga", closedBy: currentEmployee.name, closedAt,
+      paymentMethod: payMethod, total, totalCost, profit: total - totalCost, consumo,
     };
+    if (consumo.length) setInsumos(applyConsumo(insumos, consumo, -1));
     setComandas(comandas.map((c) => c.id === activeId ? comandaFechada : c));
     setMode("lista");
     setPayMethod("Dinheiro");
@@ -636,127 +720,6 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   );
 }
 
-/* ---------------- PRODUTOS ---------------- */
-
-const parseMoney = (v) => parseFloat(String(v).replace(",", ".")) || 0;
-
-function ProdutosTab({ produtos, setProdutos }) {
-  const [form, setForm] = useState({ name: "", category: "", price: "", cost: "" });
-  const [editId, setEditId] = useState(null);
-  const [editForm, setEditForm] = useState({ name: "", category: "", price: "", cost: "" });
-
-  const add = () => {
-    if (!form.name || !form.price) return;
-    setProdutos([...produtos, { id: genId(), name: form.name, category: form.category || "Outros", price: parseMoney(form.price), cost: parseMoney(form.cost) }]);
-    setForm({ name: "", category: "", price: "", cost: "" });
-  };
-  const remove = (id) => setProdutos(produtos.filter((p) => p.id !== id));
-
-  const startEdit = (p) => { setEditId(p.id); setEditForm({ name: p.name, category: p.category, price: String(p.price), cost: String(p.cost) }); };
-  const saveEdit = () => {
-    setProdutos(produtos.map((p) => p.id === editId
-      ? { ...p, name: editForm.name, category: editForm.category || "Outros", price: parseMoney(editForm.price), cost: parseMoney(editForm.cost) }
-      : p));
-    setEditId(null);
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="pdv-card rounded-lg p-4 grid grid-cols-2 sm:grid-cols-5 gap-2 items-end">
-        <Field label="Produto" value={form.name} onChange={(v) => setForm({ ...form, name: v })} />
-        <Field label="Categoria" value={form.category} onChange={(v) => setForm({ ...form, category: v })} />
-        <Field label="Preço" value={form.price} onChange={(v) => setForm({ ...form, price: v })} numeric />
-        <Field label="Custo" value={form.cost} onChange={(v) => setForm({ ...form, cost: v })} numeric />
-        <button onClick={add} className="py-2 rounded font-medium" style={{ background: "#C99A4A", color: "#231912" }}>Adicionar</button>
-      </div>
-      <div className="pdv-card rounded-lg overflow-hidden">
-        <table className="w-full text-sm">
-          <thead><tr style={{ color: "#C99A4A" }} className="text-left">
-            <th className="p-3">Produto</th><th className="p-3">Categoria</th><th className="p-3">Preço</th><th className="p-3">Custo</th><th className="p-3">Margem</th><th className="p-3"></th>
-          </tr></thead>
-          <tbody>
-            {produtos.map((p) => (
-              <tr key={p.id} style={{ borderTop: "1px solid #4A3B2A", color: "#F2E9DA" }}>
-                {editId === p.id ? (
-                  <>
-                    <td className="p-2"><input value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} className="w-full px-2 py-1 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
-                    <td className="p-2"><input value={editForm.category} onChange={(e) => setEditForm({ ...editForm, category: e.target.value })} className="w-full px-2 py-1 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
-                    <td className="p-2"><input inputMode="decimal" value={editForm.price} onChange={(e) => setEditForm({ ...editForm, price: e.target.value })} className="w-20 px-2 py-1 rounded text-sm pdv-mono" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
-                    <td className="p-2"><input inputMode="decimal" value={editForm.cost} onChange={(e) => setEditForm({ ...editForm, cost: e.target.value })} className="w-20 px-2 py-1 rounded text-sm pdv-mono" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} /></td>
-                    <td className="p-3" style={{ color: "#8A7863" }}>—</td>
-                    <td className="p-2">
-                      <div className="flex gap-1">
-                        <button onClick={saveEdit} className="text-xs px-2 py-1 rounded" style={{ background: "#7C8A5C", color: "#1D2314" }}>Salvar</button>
-                        <button onClick={() => setEditId(null)} className="text-xs px-2 py-1 rounded" style={{ background: "#3A2A1F", color: "#C9B79C" }}>Cancelar</button>
-                      </div>
-                    </td>
-                  </>
-                ) : (
-                  <>
-                    <td className="p-3">{p.name}</td>
-                    <td className="p-3" style={{ color: "#C9B79C" }}>{p.category}</td>
-                    <td className="p-3 pdv-mono">{fmtBRL(p.price)}</td>
-                    <td className="p-3 pdv-mono">{fmtBRL(p.cost)}</td>
-                    <td className="p-3 pdv-mono" style={{ color: "#7C8A5C" }}>{fmtBRL(p.price - p.cost)}</td>
-                    <td className="p-3">
-                      <div className="flex gap-2">
-                        <button onClick={() => startEdit(p)} title="Editar"><Pencil size={14} color="#C9B79C" /></button>
-                        <button onClick={() => remove(p.id)} title="Excluir"><Trash2 size={14} color="#C1553D" /></button>
-                      </div>
-                    </td>
-                  </>
-                )}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-/* ---------------- ESTOQUE ---------------- */
-
-function EstoqueTab({ insumos, setInsumos }) {
-  const [form, setForm] = useState({ name: "", unit: "", qty: "", minQty: "" });
-  const add = () => {
-    if (!form.name) return;
-    setInsumos([...insumos, { id: genId(), name: form.name, unit: form.unit || "un", qty: parseMoney(form.qty), minQty: parseMoney(form.minQty) }]);
-    setForm({ name: "", unit: "", qty: "", minQty: "" });
-  };
-  const adjust = (id, delta) => setInsumos(insumos.map((i) => (i.id === id ? { ...i, qty: Math.max(0, i.qty + delta) } : i)));
-  const remove = (id) => setInsumos(insumos.filter((i) => i.id !== id));
-  return (
-    <div className="space-y-4">
-      <div className="pdv-card rounded-lg p-4 grid grid-cols-2 sm:grid-cols-5 gap-2 items-end">
-        <Field label="Insumo" value={form.name} onChange={(v) => setForm({ ...form, name: v })} />
-        <Field label="Unidade" value={form.unit} onChange={(v) => setForm({ ...form, unit: v })} />
-        <Field label="Qtd. atual" value={form.qty} onChange={(v) => setForm({ ...form, qty: v })} numeric />
-        <Field label="Estoque mín." value={form.minQty} onChange={(v) => setForm({ ...form, minQty: v })} numeric />
-        <button onClick={add} className="py-2 rounded font-medium" style={{ background: "#C99A4A", color: "#231912" }}>Adicionar</button>
-      </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        {insumos.map((i) => {
-          const low = i.qty <= i.minQty;
-          return (
-            <div key={i.id} className="pdv-card rounded-lg p-3 flex items-center justify-between">
-              <div>
-                <div className="text-sm font-medium flex items-center gap-1" style={{ color: "#F2E9DA" }}>{i.name} {low && <AlertTriangle size={13} color="#E0A36E" />}</div>
-                <div className="pdv-mono text-xs" style={{ color: low ? "#E0A36E" : "#C9B79C" }}>{i.qty} {i.unit} (mín. {i.minQty})</div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button onClick={() => adjust(i.id, -1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Minus size={18} color="#F2E9DA" /></button>
-                <button onClick={() => adjust(i.id, 1)} className="p-3 rounded-lg" style={{ background: "#3A2A1F" }}><Plus size={18} color="#F2E9DA" /></button>
-                <button onClick={() => remove(i.id)} className="p-2"><Trash2 size={16} color="#C1553D" /></button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 /* ---------------- EQUIPE ---------------- */
 
 function EquipeTab({ funcionarios, setFuncionarios, currentEmployee, config, setConfig }) {
@@ -817,36 +780,68 @@ function EquipeTab({ funcionarios, setFuncionarios, currentEmployee, config, set
 
 /* ---------------- CAIXA ---------------- */
 
-function CaixaTab({ vendas, filtro, setFiltro, mes, setMes, setComandas, comandas }) {
+function CaixaTab({ vendas, filtro, setFiltro, mes, setMes, dia, setDia, saidas, setSaidasAll, todasSaidas, currentEmployee, setComandas, comandas, insumos, setInsumos, onExport, exporting }) {
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const [confirmSaida, setConfirmSaida] = useState(null);
+  const [saidaForm, setSaidaForm] = useState({ desc: "", value: "", date: todayStr() });
   const excluirVenda = (id) => {
+    const venda = comandas.find((c) => c.id === id);
+    if (venda && venda.consumo && venda.consumo.length) setInsumos(applyConsumo(insumos, venda.consumo, +1));
     setComandas(comandas.filter((c) => c.id !== id));
     setConfirmDelete(null);
   };
+  const rotulo = filtro === "mes" ? mes : filtro === "dia" ? dia : filtro === "hoje" ? "hoje" : "total";
   const total = vendas.reduce((s, v) => s + v.total, 0);
-  const lucro = vendas.reduce((s, v) => s + v.profit, 0);
+  const cmv = vendas.reduce((s, v) => s + v.totalCost, 0);
+  const lucroBruto = vendas.reduce((s, v) => s + v.profit, 0);
+  const totalSaidas = saidas.reduce((s, x) => s + x.amount, 0);
+  const lucroReal = lucroBruto - totalSaidas;
   const porPagamento = PAY_METHODS.reduce((acc, m) => { acc[m] = vendas.filter((v) => v.paymentMethod === m).reduce((s, v) => s + v.total, 0); return acc; }, {});
   const porFuncionario = {};
   vendas.forEach((v) => { porFuncionario[v.closedBy] = (porFuncionario[v.closedBy] || 0) + v.total; });
 
+  const saidaValor = parseMoney(saidaForm.value);
+  const saidaOk = saidaForm.desc.trim() && saidaValor > 0;
+  const addSaida = () => {
+    if (!saidaOk) return;
+    const nova = { id: genId(), date: saidaForm.date || todayStr(), desc: saidaForm.desc.trim(), amount: saidaValor, by: currentEmployee.name };
+    setSaidasAll([nova, ...todasSaidas]);
+    setSaidaForm({ ...saidaForm, desc: "", value: "" });
+  };
+  const removeSaida = (id) => { setSaidasAll(todasSaidas.filter((x) => x.id !== id)); setConfirmSaida(null); };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2 items-center">
-        {[{ id: "hoje", label: "Hoje" }, { id: "mes", label: "Mensal" }, { id: "todos", label: "Todo o período" }].map((f) => (
-          <button key={f.id} onClick={() => setFiltro(f.id)} className="px-3 py-1.5 rounded text-sm"
+        {[{ id: "hoje", label: "Hoje" }, { id: "dia", label: "Escolher dia" }, { id: "mes", label: "Mensal" }, { id: "todos", label: "Todo o período" }].map((f) => (
+          <button key={f.id} onClick={() => setFiltro(f.id)} className="px-3 py-2 rounded text-sm"
             style={{ background: filtro === f.id ? "#C99A4A" : "#3A2A1F", color: filtro === f.id ? "#231912" : "#C9B79C" }}>{f.label}</button>
         ))}
+        {filtro === "dia" && (
+          <input type="date" value={dia} onChange={(e) => e.target.value && setDia(e.target.value)}
+            className="px-2 py-2 rounded text-sm pdv-mono" style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
+        )}
         {filtro === "mes" && (
           <input type="month" value={mes} onChange={(e) => setMes(e.target.value)}
-            className="px-2 py-1.5 rounded text-sm pdv-mono" style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
+            className="px-2 py-2 rounded text-sm pdv-mono" style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
         )}
+        <button
+          onClick={() => onExport(rotulo)}
+          disabled={exporting || (vendas.length === 0 && saidas.length === 0)}
+          className="ml-auto flex items-center gap-2 px-3 py-2 rounded-lg text-sm disabled:opacity-40"
+          style={{ background: "#3A2A1F", color: "#F2E9DA", border: "1px solid #4A3B2A" }}
+        >
+          <Download size={16} /> {exporting ? "Gerando..." : "Baixar Excel"}
+        </button>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <Stat label="Total vendido" value={fmtBRL(total)} color="#F2E9DA" />
-        <Stat label="Lucro" value={fmtBRL(lucro)} color="#7C8A5C" />
-        <Stat label="Comandas pagas" value={vendas.length} color="#F2E9DA" />
-        <Stat label="Margem média" value={total ? `${((lucro / total) * 100).toFixed(0)}%` : "—"} color="#C99A4A" />
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <Stat label="Total vendido" value={fmtBRL(total)} color="#F2E9DA" sub={`${vendas.length} comanda(s) paga(s)`} />
+        <Stat label="CMV (custo das vendas)" value={fmtBRL(cmv)} color="#E0A36E" sub={total ? `${fmtPct((cmv / total) * 100)} das vendas` : "—"} />
+        <Stat label="Lucro bruto" value={fmtBRL(lucroBruto)} color="#7C8A5C" sub="vendas − CMV" />
+        <Stat label="Saídas de valores" value={fmtBRL(totalSaidas)} color="#C1553D" sub={`${saidas.length} lançamento(s)`} />
+        <Stat label="Lucro real" value={fmtBRL(lucroReal)} color={lucroReal >= 0 ? "#7C8A5C" : "#C1553D"} sub="lucro bruto − saídas" />
+        <Stat label="Margem real" value={total ? fmtPct((lucroReal / total) * 100) : "—"} color="#C99A4A" sub="lucro real ÷ vendido" />
       </div>
 
       <div className="grid grid-cols-3 gap-3">
@@ -871,13 +866,69 @@ function CaixaTab({ vendas, filtro, setFiltro, mes, setMes, setComandas, comanda
         </div>
       )}
 
+      <div className="pdv-card rounded-lg p-4 space-y-3">
+        <div>
+          <h4 className="pdv-serif text-sm" style={{ color: "#C99A4A" }}>Saídas de valores</h4>
+          <div className="text-xs" style={{ color: "#8A7863" }}>
+            Gastos que não são compra de estoque (luz, água, aluguel...). Saem direto do lucro real. Compras de insumos não entram aqui: o custo delas já está no CMV.
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {["Conta de luz", "Água", "Aluguel", "Internet", "Salário", "Manutenção"].map((n) => (
+            <button key={n} onClick={() => setSaidaForm({ ...saidaForm, desc: n })} className="text-xs px-2.5 py-1.5 rounded-full"
+              style={{ background: "#3A2A1F", color: "#C9B79C" }}>{n}</button>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+          <div className="col-span-2">
+            <Field label="Descrição" value={saidaForm.desc} onChange={(v) => setSaidaForm({ ...saidaForm, desc: v })} placeholder="Ex.: Conta de luz de novembro" />
+          </div>
+          <Field label="Valor (R$)" value={saidaForm.value} onChange={(v) => setSaidaForm({ ...saidaForm, value: v })} numeric />
+          <label className="text-xs" style={{ color: "#C9B79C" }}>
+            Data
+            <input type="date" value={saidaForm.date} onChange={(e) => setSaidaForm({ ...saidaForm, date: e.target.value })}
+              className="block w-full mt-1 px-2 py-2 rounded text-sm pdv-mono" style={inputStyle} />
+          </label>
+        </div>
+        <button onClick={addSaida} disabled={!saidaOk} className="px-4 py-2.5 rounded-lg text-sm font-medium disabled:opacity-40"
+          style={{ background: "#C1553D", color: "#F2E9DA" }}>Lançar saída</button>
+
+        {saidas.length > 0 && (
+          <div className="overflow-hidden rounded" style={{ border: "1px solid #4A3B2A" }}>
+            <table className="w-full text-sm">
+              <tbody>
+                {[...saidas].sort((a, b) => String(b.date).localeCompare(String(a.date))).map((x) => (
+                  <tr key={x.id} style={{ borderTop: "1px solid #4A3B2A", color: "#F2E9DA" }}>
+                    <td className="p-2.5 pdv-mono">{fmtDateBR(x.date)}</td>
+                    <td className="p-2.5">{x.desc}</td>
+                    <td className="p-2.5 pdv-mono" style={{ color: "#C1553D" }}>− {fmtBRL(x.amount)}</td>
+                    <td className="p-2.5 hidden sm:table-cell" style={{ color: "#C9B79C" }}>{x.by}</td>
+                    <td className="p-2.5 text-right">
+                      {confirmSaida === x.id ? (
+                        <div className="flex gap-1 justify-end">
+                          <button onClick={() => removeSaida(x.id)} className="text-xs px-2 py-1.5 rounded" style={{ background: "#C1553D", color: "#F2E9DA" }}>Apagar</button>
+                          <button onClick={() => setConfirmSaida(null)} className="text-xs px-2 py-1.5 rounded" style={{ background: "#3A2A1F", color: "#C9B79C" }}>Não</button>
+                        </div>
+                      ) : (
+                        <button onClick={() => setConfirmSaida(x.id)} title="Apagar saída"><Trash2 size={14} color="#C1553D" /></button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {saidas.length === 0 && <div className="text-xs" style={{ color: "#8A7863" }}>Nenhuma saída neste período.</div>}
+      </div>
+
       <div className="pdv-card rounded-lg overflow-hidden">
         <table className="w-full text-sm">
           <thead><tr style={{ color: "#C99A4A" }} className="text-left">
             <th className="p-3">Ticket</th><th className="p-3">Hora</th><th className="p-3">Itens</th><th className="p-3">Pagamento</th><th className="p-3">Funcionário</th><th className="p-3">Total</th><th className="p-3">Lucro</th><th className="p-3"></th>
           </tr></thead>
           <tbody>
-            {vendas.sort((a, b) => new Date(b.closedAt) - new Date(a.closedAt)).map((v) => (
+            {[...vendas].sort((a, b) => new Date(b.closedAt) - new Date(a.closedAt)).map((v) => (
               <tr key={v.id} style={{ borderTop: "1px solid #4A3B2A", color: "#F2E9DA" }}>
                 <td className="p-3 pdv-mono">#{v.ticketNumber}</td>
                 <td className="p-3 pdv-mono">{new Date(v.closedAt).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</td>
@@ -968,24 +1019,6 @@ function ReceiptPrint({ data }) {
       <div style={{ fontSize: "10px", marginTop: "2px" }}>Pagamento: {c.paymentMethod || "-"}</div>
       <div style={{ borderTop: "1px dashed #000", margin: "8px 0 4px" }} />
       <div style={{ textAlign: "center", fontSize: "10px" }}>Obrigado, volte sempre!</div>
-    </div>
-  );
-}
-function Field({ label, value, onChange, numeric }) {
-  return (
-    <label className="text-xs" style={{ color: "#C9B79C" }}>
-      {label}
-      <input type="text" inputMode={numeric ? "decimal" : "text"} value={value} onChange={(e) => onChange(e.target.value)}
-        className="block w-full mt-1 px-2 py-1.5 rounded text-sm" style={{ background: "#231912", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
-    </label>
-  );
-}
-
-function Stat({ label, value, color }) {
-  return (
-    <div className="pdv-card rounded-lg p-3">
-      <div className="text-xs" style={{ color: "#C9B79C" }}>{label}</div>
-      <div className="pdv-serif text-xl" style={{ color }}>{value}</div>
     </div>
   );
 }
