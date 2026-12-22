@@ -4,7 +4,7 @@ import { loadShared, saveShared, subscribeShared, TEST_MODE } from "./lib/storag
 import { Field, Stat, inputStyle } from "./ui";
 import EstoqueTab from "./EstoqueTab";
 import ProdutosTab from "./ProdutosTab";
-import { genId, todayStr, localDateStr, localMonthStr, fmtBRL, fmtPct, fmtDateBR, parseMoney } from "./lib/utils";
+import { genId, todayStr, localDateStr, localMonthStr, fmtBRL, fmtPct, fmtDateBR, parseMoney, norm } from "./lib/utils";
 import {
   normalizeInsumo, normalizeProduto, productCost, consumoDaVenda, applyConsumo,
 } from "./lib/estoque";
@@ -106,27 +106,27 @@ export default function PDVCafeteria() {
         loadShared(KEYS.compras, []),
         loadShared(KEYS.saidas, []),
       ]);
-      setProdutos(Array.isArray(p) ? p.map(normalizeProduto) : SEED_PRODUTOS.map(normalizeProduto));
-      setInsumos(Array.isArray(i) ? i.map(normalizeInsumo) : SEED_INSUMOS.map(normalizeInsumo));
-      setComandas(Array.isArray(c) ? c : []);
-      setFuncionarios(Array.isArray(f) ? f : []);
-      setConfig({ ...SEED_CONFIG, ...(cfg || {}) });
-      setCompras(Array.isArray(cp) ? cp : []);
-      setSaidas(Array.isArray(sd) ? sd : []);
+      setProdutos(p.map(normalizeProduto));
+      setInsumos(i.map(normalizeInsumo));
+      setComandas(c);
+      setFuncionarios(f);
+      setConfig({ ...SEED_CONFIG, ...cfg });
+      setCompras(cp);
+      setSaidas(sd);
       setReady(true);
     })();
   }, []);
 
-  // Mantém os aparelhos sincronizados em tempo real
+  // Mantém os 3 aparelhos sincronizados em tempo real
   useEffect(() => {
     const setterByKey = {
-      [KEYS.produtos]: (v) => setProdutos((Array.isArray(v) ? v : []).map(normalizeProduto)),
-      [KEYS.insumos]: (v) => setInsumos((Array.isArray(v) ? v : []).map(normalizeInsumo)),
-      [KEYS.comandas]: (v) => setComandas(Array.isArray(v) ? v : []),
-      [KEYS.funcionarios]: (v) => setFuncionarios(Array.isArray(v) ? v : []),
-      [KEYS.config]: (v) => setConfig({ ...SEED_CONFIG, ...(v || {}) }),
-      [KEYS.compras]: (v) => setCompras(Array.isArray(v) ? v : []),
-      [KEYS.saidas]: (v) => setSaidas(Array.isArray(v) ? v : []),
+      [KEYS.produtos]: (v) => setProdutos(v.map(normalizeProduto)),
+      [KEYS.insumos]: (v) => setInsumos(v.map(normalizeInsumo)),
+      [KEYS.comandas]: setComandas,
+      [KEYS.funcionarios]: setFuncionarios,
+      [KEYS.config]: setConfig,
+      [KEYS.compras]: setCompras,
+      [KEYS.saidas]: setSaidas,
     };
     const unsubscribe = subscribeShared((key, value) => {
       const setter = setterByKey[key];
@@ -179,11 +179,8 @@ export default function PDVCafeteria() {
 
   if (!ready) {
     return (
-      <div style={{ fontFamily: "Inter, sans-serif" }} className="min-h-screen flex flex-col bg-stone-900 text-amber-50">
-        <TestBanner />
-        <div className="flex-1 flex items-center justify-center">
-          Carregando caixa...
-        </div>
+      <div style={{ fontFamily: "Inter, sans-serif" }} className="min-h-screen flex items-center justify-center bg-stone-900 text-amber-50">
+        Carregando caixa...
       </div>
     );
   }
@@ -361,8 +358,8 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center relative pt-10" style={{ background: "#231912", fontFamily: "Inter, sans-serif" }}>
-      <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 50 }}><TestBanner /></div>
+    <div className="min-h-screen flex items-center justify-center" style={{ background: "#231912", fontFamily: "Inter, sans-serif" }}>
+      <div style={{ position: "fixed", top: 0, left: 0, right: 0 }}><TestBanner /></div>
       <style>{`.pdv-serif { font-family: 'Fraunces', serif; } .pdv-mono { font-family: 'IBM Plex Mono', monospace; }`}</style>
       <div className="pdv-card rounded-xl p-6 w-full max-w-sm" style={{ background: "#2F241A", border: "1px solid #4A3B2A" }}>
         <div className="flex items-center gap-2 mb-5 justify-center">
@@ -420,13 +417,14 @@ function LoginScreen({ funcionarios, setFuncionarios, onLogin }) {
 /* ---------------- COMANDAS ---------------- */
 
 function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint, maxTickets, insumos, setInsumos }) {
-  const [mode, setMode] = useState("lista");
+  const [mode, setMode] = useState("lista"); // lista | nova | editar | pagar
   const [activeId, setActiveId] = useState(null);
   const [cart, setCart] = useState([]);
   const [clientName, setClientName] = useState("");
   const [buscaTicket, setBuscaTicket] = useState("");
   const [buscaErro, setBuscaErro] = useState("");
   const [flashId, setFlashId] = useState(null);
+  const [buscaProduto, setBuscaProduto] = useState("");
 
   const abertas = comandas.filter((c) => c.status === "aberta").sort((a, b) => a.ticketNumber - b.ticketNumber);
 
@@ -441,11 +439,13 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
     for (let n = 1; n <= maxTickets; n++) {
       if (!emUso.has(n)) return n;
     }
-    return maxTickets + 1;
+    return maxTickets + 1; // todas as fichas em uso — número extra temporário
   };
 
-  const startNova = () => { setCart([]); setClientName(""); setMode("nova"); setActiveId(null); };
-  const startEditar = (comanda) => { setActiveId(comanda.id); setCart(comanda.items); setMode("editar"); };
+  const startNova = () => { setBuscaProduto(""); setCart([]); setClientName(""); setMode("nova"); setActiveId(null); };
+
+  const startEditar = (comanda) => { setBuscaProduto(""); setActiveId(comanda.id); setCart(comanda.items); setMode("editar"); };
+
   const startPagar = (comanda) => { setActiveId(comanda.id); setMode("pagar"); };
 
   const buscarPorNumero = () => {
@@ -470,7 +470,6 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
     window.clearTimeout(window.__pdvFlashTimeout);
     window.__pdvFlashTimeout = window.setTimeout(() => setFlashId(null), 450);
   };
-
   const changeQty = (idx, delta) => {
     setCart((prev) => {
       const next = [...prev];
@@ -480,7 +479,6 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
       return next;
     });
   };
-
   const removeItem = (idx) => setCart((prev) => prev.filter((_, i) => i !== idx));
   const cartTotal = useMemo(() => cart.reduce((s, it) => s + it.price * it.qty, 0), [cart]);
 
@@ -510,6 +508,7 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   const confirmarPagamento = () => {
     const comanda = comandas.find((c) => c.id === activeId);
     if (!comanda) return;
+    // Custo de cada item vale o do momento do pagamento (custo médio atual dos insumos)
     const items = comanda.items.map((it) => {
       const p = produtos.find((x) => x.id === it.productId);
       return p ? { ...it, cost: productCost(p, insumos) } : it;
@@ -517,6 +516,7 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
     const total = items.reduce((s, it) => s + it.price * it.qty, 0);
     const totalCost = items.reduce((s, it) => s + it.cost * it.qty, 0);
     const closedAt = new Date().toISOString();
+    // Baixa automática dos insumos pela receita; guarda o que saiu para poder devolver se a venda for excluída
     const consumo = consumoDaVenda(items, produtos, insumos);
     const comandaFechada = {
       ...comanda, items, status: "paga", closedBy: currentEmployee.name, closedAt,
@@ -535,6 +535,9 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   };
 
   if (mode === "nova" || mode === "editar") {
+    const termo = norm(buscaProduto.trim());
+    const produtosVisiveis = termo ? produtos.filter((p) => norm(p.name).includes(termo) || norm(p.category).includes(termo)) : produtos;
+    const categoriasVisiveis = categorias.filter((cat) => produtosVisiveis.some((p) => p.category === cat));
     return (
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 space-y-5">
@@ -542,11 +545,34 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
             <input placeholder="Nome do cliente (opcional)" value={clientName} onChange={(e) => setClientName(e.target.value)}
               className="w-full px-3 py-2 rounded text-sm mb-2" style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }} />
           )}
-          {categorias.map((cat) => (
+          <div className="relative">
+            <Search size={18} color="#8A7863" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)" }} />
+            <input
+              type="text"
+              inputMode="search"
+              placeholder="Buscar produto..."
+              value={buscaProduto}
+              onChange={(e) => setBuscaProduto(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && produtosVisiveis.length === 1) { addToCart(produtosVisiveis[0]); setBuscaProduto(""); }
+              }}
+              className="w-full pl-10 pr-10 py-3 rounded text-base"
+              style={{ background: "#2F241A", border: "1px solid #4A3B2A", color: "#F2E9DA" }}
+            />
+            {buscaProduto && (
+              <button onClick={() => setBuscaProduto("")} title="Limpar busca" className="absolute p-1" style={{ right: 10, top: "50%", transform: "translateY(-50%)" }}>
+                <X size={18} color="#C9B79C" />
+              </button>
+            )}
+          </div>
+          {termo && categoriasVisiveis.length === 0 && (
+            <div className="text-sm" style={{ color: "#8A7863" }}>Nenhum produto encontrado para "{buscaProduto}".</div>
+          )}
+          {categoriasVisiveis.map((cat) => (
             <div key={cat}>
               <h3 className="pdv-serif text-sm uppercase tracking-wide mb-2" style={{ color: "#C99A4A" }}>{cat}</h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {produtos.filter((p) => p.category === cat).map((p) => {
+                {produtosVisiveis.filter((p) => p.category === cat).map((p) => {
                   const flashing = flashId === p.id;
                   return (
                     <button key={p.id} onClick={() => addToCart(p)}
@@ -720,7 +746,7 @@ function ComandasTab({ produtos, comandas, setComandas, currentEmployee, onPrint
   );
 }
 
-/* ---------------- EQUIPE ---------------- */
+/* ---------------- PRODUTOS ---------------- */
 
 function EquipeTab({ funcionarios, setFuncionarios, currentEmployee, config, setConfig }) {
   const [form, setForm] = useState({ name: "", pin: "", role: "funcionario" });
@@ -786,6 +812,7 @@ function CaixaTab({ vendas, filtro, setFiltro, mes, setMes, dia, setDia, saidas,
   const [saidaForm, setSaidaForm] = useState({ desc: "", value: "", date: todayStr() });
   const excluirVenda = (id) => {
     const venda = comandas.find((c) => c.id === id);
+    // Se a venda tinha baixado insumos, devolve ao estoque
     if (venda && venda.consumo && venda.consumo.length) setInsumos(applyConsumo(insumos, venda.consumo, +1));
     setComandas(comandas.filter((c) => c.id !== id));
     setConfirmDelete(null);
